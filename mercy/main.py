@@ -22,16 +22,18 @@ robot = DriveBase(left_motor, right_motor, wheel_diameter=55.5, axle_track=175)
 
 # --- Maze Tuning Parameters ---
 MAZE_SPEED = 115      # mm/s
-TARGET_DIST = 170     # mm from right wall
+TARGET_DIST = 200     # mm from right wall
 OPEN_DIST = 375       # mm: right side considered open
+OPEN_CONFIRM_READINGS = 4  # consecutive open readings required before turning right
+FOLLOW_OPEN_GRACE_MS = 600 # ignore openings briefly after entering FOLLOW
 KP_WALL = 0.4         # Wall-following proportional gain
-KP_HEADING = 10.0     # Heading correction gain for driving straight
-HEADING_MAX = 60      # Clamp on heading correction (deg/s)
+KP_HEADING = 4.0     # Heading correction gain for driving straight
+HEADING_MAX = 35      # Clamp on heading correction (deg/s)
 TURN_RATE = 35        # Max turn rate (deg/s)
 BACKUP_TIME = 1400    # ms of reversing after a bumper hit
 BUMPER_GRACE = 500    # ms after entering FOLLOW before the bumper can trigger BACKUP
-WALL_ANGLE_GAIN = 0.15   # degrees of heading offset per mm of wall error
-WALL_ANGLE_MAX = 15      # max degrees off the corridor heading
+WALL_ANGLE_GAIN = 0.05   # degrees of heading offset per mm of wall error
+WALL_ANGLE_MAX = 5      # hard max degrees off the corridor heading after all wall corrections
 ENTER_MAX_MS = 20000
 TURN_TOL = 2
 
@@ -47,14 +49,37 @@ COLOR_ACTIONS = [
     (Color.BLACK,  "MANUAL"),
     (Color.GREEN, "FINISH")
 ]
+# Once FINISH is armed ('o'), ONLY these actions are detected; every other color is ignored.
+# Add "PAUSE" here if red should still stop the robot while armed.
+ACTIVE_WHEN_ARMED = ["PAUSE", "FINISH"]
 PAUSE_MS = 1000       # how long a "PAUSE" color stops the robot
-STABLE_READINGS = 12   # consecutive identical readings before a color counts
+STABLE_READINGS = 8   # consecutive identical readings before a color counts
 
 # --- Heading Snap (re-aligns the gyro to the maze walls) ---
 SNAP_WINDOW_MS = 1500 # wall distance must stay steady this long ...
 SNAP_DIST_TOL = 12    # ... within this many mm (robot is parallel to the wall)
 SNAP_MIN_ERR = 2      # deg: ignore heading errors smaller than this
 SNAP_MAX_ERR = 15     # deg: don't snap if the heading is further off than this
+
+# --- Wall Trim (removes the steady offset from the wall when the gyro grid is slightly off) ---
+# While following a wall, the slope of the wall distance tells us the robot's true angle to
+# the wall. The gap between that and the gyro heading is the "trim", added to the steering
+# target. Nothing is rewritten in the gyro; it only changes where FOLLOW aims.
+WALL_TRIM_ENABLED = False
+WALL_TRIM_MAX = 8      # deg: largest correction it may learn
+WALL_TRIM_ALPHA = 0.15 # how fast the trim follows each new estimate (0-1)
+TRIM_WINDOW_MS = 1500  # history used for the slope
+TRIM_MIN_TRAVEL = 80   # mm the wheels must roll inside the window (stuck/paused doesn't count)
+TRIM_MAX_RANGE = 60    # mm: skip the estimate if the wall distance varies more than this (corner/stub)
+
+# --- Gentle wall-trend correction ---
+# Uses how right-wall distance changes while moving to detect a physical angle that
+# the gyro may not see. This never rewrites the gyro and is combined with the normal
+# distance correction before a final +/- WALL_ANGLE_MAX clamp.
+WALL_TREND_MAX = 2.0       # deg: maximum extra correction from wall-distance trend
+WALL_TREND_GAIN = 0.035    # deg correction per (mm/s) of wall-distance change
+WALL_TREND_ALPHA = 0.20    # low-pass filter; smaller = gentler/smoother
+WALL_TREND_MIN_MS = 150    # minimum time between trend samples
 
 # --- Debug Settings ---
 DEBUG = True          # master switch for all prints
@@ -65,6 +90,7 @@ clock = StopWatch()
 autopilot_active = False
 state = "STRAIGHT"
 state_start = 0
+open_readings = 0
 turn_target = 0
 last_log_time = 0
 
@@ -73,7 +99,18 @@ last_color = None     # last confirmed color (actions only fire when this change
 candidate = None      # color currently being confirmed
 confidence = 0        # consecutive readings of candidate
 in_turn = False       # True while turn_to is running; colors are ignored then
-finish_armed = False  # FINISH does nothing until the driver sends 'o'
+finish_armed = False  # FINISH sequence starts when the driver sends 'o'
+finish_white_seen = False  # after 'o', FINISH stays inactive until WHITE is confirmed
+
+# Wall trim state
+wall_trim = 0         # deg, learned for the wall currently being followed
+trim_samples = []     # (time_ms, travel_mm, dist, heading)
+last_trim_sample = 0
+
+# Gentle wall-trend state
+last_trend_time = 0
+last_trend_dist = None
+wall_trend_correction = 0.0
 
 # Heading snap state
 heading_offset = 0    # added to the gyro reading so heading() matches the maze walls
@@ -118,12 +155,19 @@ def stop_all():
 
 
 def set_state(new_state, reason=""):
-    global state, state_start, wall_samples
+    global state, state_start, wall_samples, open_readings, wall_trim, trim_samples
+    global last_trend_time, last_trend_dist, wall_trend_correction
     if DEBUG:
         log("STATE", "{} -> {} ({}) {}".format(state, new_state, reason, sensors()))
     state = new_state
     state_start = clock.time()
     wall_samples = []     # a new state starts a fresh steady-wall measurement
+    open_readings = 0     # require a fresh run of open ultrasonic readings
+    wall_trim = 0         # every new state/wall starts without a learned trim
+    trim_samples = []
+    last_trend_time = 0
+    last_trend_dist = None
+    wall_trend_correction = 0.0
 
 
 def elapsed():
@@ -162,6 +206,87 @@ def try_snap(dist):
     log("SNAP", "wall steady ({}-{}mm): heading {} -> {} (turn_target {})".format(
         min(dists), max(dists), before, heading(), turn_target))
     wall_samples = []
+
+
+def odometer_mm():
+    """Average wheel travel in mm. Turning in place cancels out, so only driving counts."""
+    return (left_motor.angle() + right_motor.angle()) / 2 * (3.14159 * 55.5 / 360)
+
+
+def update_wall_trim(dist):
+    """Estimate the wall direction from the slope of the distance and update wall_trim."""
+    global wall_trim, trim_samples, last_trim_sample
+    if not WALL_TRIM_ENABLED:
+        return
+    now = clock.time()
+    if now - last_trim_sample < 50:
+        return
+    last_trim_sample = now
+
+    trim_samples.append((now, odometer_mm(), dist, heading()))
+    while now - trim_samples[0][0] > TRIM_WINDOW_MS:
+        trim_samples.pop(0)
+    if now - trim_samples[0][0] < TRIM_WINDOW_MS * 0.8:
+        return          # not enough history yet
+
+    travel = trim_samples[-1][1] - trim_samples[0][1]
+    if abs(travel) < TRIM_MIN_TRAVEL:
+        return          # barely moving: the distance slope means nothing
+    sign = 1 if travel > 0 else -1          # makes forward count up whichever way the motors count
+    n = len(trim_samples)
+    xs = [sign * s[1] for s in trim_samples]
+    ds = [s[2] for s in trim_samples]
+    if max(ds) - min(ds) > TRIM_MAX_RANGE:
+        return          # not a straight wall (corner, stub, bad reading)
+
+    mx = sum(xs) / n
+    my = sum(ds) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    if sxx < 1:
+        return
+    slope = sum((x - mx) * (d - my) for x, d in zip(xs, ds)) / sxx   # mm of distance per mm travelled
+    psi = -slope * 57.3                     # deg; + means the robot is angled toward the wall
+    g_avg = sum(s[3] for s in trim_samples) / n
+    wall_dir = g_avg - psi - turn_target    # wall direction in the gyro frame, relative to the grid
+    wall_dir = max(-WALL_TRIM_MAX, min(WALL_TRIM_MAX, wall_dir))
+    wall_trim += WALL_TRIM_ALPHA * (wall_dir - wall_trim)
+
+
+def update_wall_trend(dist):
+    """Return a gentle steering offset from the trend in right-wall distance.
+
+    Increasing distance means the robot is physically moving away from the right wall,
+    so steer slightly right (positive offset). Decreasing distance means it is moving
+    toward the wall, so steer slightly left (negative offset). The result is filtered
+    and limited to +/- WALL_TREND_MAX.
+    """
+    global last_trend_time, last_trend_dist, wall_trend_correction
+    now = clock.time()
+
+    if last_trend_dist is None:
+        last_trend_dist = dist
+        last_trend_time = now
+        wall_trend_correction = 0.0
+        return wall_trend_correction
+
+    dt = now - last_trend_time
+    if dt < WALL_TREND_MIN_MS:
+        return wall_trend_correction
+
+    # Ignore/open-reset very large readings so a doorway cannot create a trend kick.
+    if dist >= OPEN_DIST or last_trend_dist >= OPEN_DIST:
+        last_trend_dist = dist
+        last_trend_time = now
+        wall_trend_correction *= 0.5
+        return wall_trend_correction
+
+    rate = (dist - last_trend_dist) * 1000.0 / dt  # mm/s; + means moving away from right wall
+    desired = max(-WALL_TREND_MAX, min(WALL_TREND_MAX, WALL_TREND_GAIN * rate))
+    wall_trend_correction += WALL_TREND_ALPHA * (desired - wall_trend_correction)
+
+    last_trend_dist = dist
+    last_trend_time = now
+    return wall_trend_correction
 
 
 def drive_straight(speed, target_heading):
@@ -234,10 +359,10 @@ def turn_to(target, timeout=None):
             rate = TURN_RATE
         elif rate < -TURN_RATE:
             rate = -TURN_RATE
-        if 0 < rate < 12:
-            rate = 12
-        elif -12 < rate < 0:
-            rate = -12
+        if 0 < rate < 8:
+            rate = 8
+        elif -8 < rate < 0:
+            rate = -8
 
         robot.drive(0, rate)
         if iterations % TURN_LOG_EVERY == 0:
@@ -257,15 +382,35 @@ def turn_to(target, timeout=None):
     # is now, so throw them away and let the vote start fresh.
     in_turn = False
     reset_color_debounce()
+    return reached
 
 
 def start_turn(delta, then):
-    global turn_target
+    global turn_target, heading_offset
     before = heading()
-    turn_target = round((before + delta) / 90) * 90
-    log("TURN", "start_turn delta={} gyro_now={} -> turn_target={} then={}".format(
-        delta, before, turn_target, then))
-    turn_to(turn_target)
+    old_target = turn_target
+
+    # The logical maze heading always moves in exact 90-degree grid steps.
+    turn_target += delta
+
+    # The physical turn is measured RELATIVE to the gyro reading at the exact
+    # instant the turn begins. Drift accumulated while driving therefore cannot
+    # turn a requested 90-degree maneuver into 104 degrees (or only 57 degrees).
+    physical_target = before + delta
+    log("TURN", "start_turn delta={} gyro_now={} relative_target={} grid {} -> {} then={}".format(
+        delta, before, physical_target, old_target, turn_target, then))
+    reached = turn_to(physical_target)
+
+    if reached:
+        # Rebase the gyro coordinate system to the logical maze grid after every
+        # successful turn. heading() is now exactly ..., -180, -90, 0, 90, ...
+        gyro.reset_angle(turn_target)
+        heading_offset = 0
+        log("TURN", "REBASE gyro -> logical grid {} (heading={})".format(
+            turn_target, heading()))
+    else:
+        log("TURN", "REBASE skipped because turn did not reach target; heading={}".format(heading()))
+
     set_state(then, "turn complete")
 
 
@@ -319,11 +464,12 @@ def do_manual():
 
 def do_finish():
     """End of the maze: stop and turn autopilot off. Ignored until armed with 'o'."""
-    global autopilot_active, finish_armed
+    global autopilot_active, finish_armed, finish_white_seen
     if not finish_armed:
         log("COLOR", "FINISH color seen but not armed (press 'o' to arm), ignoring")
         return
     finish_armed = False        # one-shot: press 'o' again to re-arm
+    finish_white_seen = False
     if autopilot_active:
         autopilot_active = False
         stop_all()
@@ -349,7 +495,7 @@ def reset_color_debounce():
 
 def check_color():
     """Debounced, edge-triggered color check: an action fires once when a new color is confirmed."""
-    global last_color, candidate, confidence
+    global last_color, candidate, confidence, finish_white_seen
     if in_turn:
         return
 
@@ -367,8 +513,27 @@ def check_color():
         for c, a in COLOR_ACTIONS:
             if c == candidate:
                 action = a
+
+        # Pressing 'o' arms a two-stage finish sequence. RED/PAUSE is a stop
+        # sign and is always obeyed. Other mapped actions stay inactive until
+        # WHITE has been confirmed once; only then can FINISH end the run.
+        if finish_armed and not finish_white_seen:
+            if candidate == Color.WHITE:
+                finish_white_seen = True
+                log("COLOR", "WHITE confirmed after 'o': FINISH detection now active")
+                return
+            elif action == "PAUSE":
+                log("COLOR", "confirmed {} -> action {} (always active)".format(candidate, action))
+                do_pause()
+                return
+            elif action is not None:
+                log("COLOR", "{} ignored: waiting for WHITE before FINISH detection".format(action))
+                return
+
         log("COLOR", "confirmed {} -> action {}".format(candidate, action))
-        if action is not None:
+        if finish_armed and action is not None and action not in ACTIVE_WHEN_ARMED:
+            log("COLOR", "{} ignored: FINISH is armed, only {} active".format(action, ACTIVE_WHEN_ARMED))
+        elif action is not None:
             handler = COLOR_HANDLERS.get(action)
             if handler is None:
                 log("COLOR", "WARN unknown action '{}' in COLOR_ACTIONS".format(action))
@@ -379,7 +544,9 @@ def check_color():
 # ---------------------------------------------------------------- autopilot
 def autopilot_step():
     if state == "STRAIGHT":
-        drive_straight(MAZE_SPEED, turn_target)
+        # DriveBase already tracks straight well physically; do not let small gyro
+        # errors create continuous steering corrections in normal corridors.
+        robot.drive(MAZE_SPEED, 0)
         if bumper.pressed():
             set_state("BACKUP", "bumper pressed in STRAIGHT")
 
@@ -399,27 +566,47 @@ def autopilot_step():
             elif log_due():
                 log("FOLLOW", "bumper pressed but ignored (grace, elapsed={})".format(elapsed()))
         dist = ultra_sensor.distance()
-        if dist > OPEN_DIST:
-            set_state("CLEAR_CORNER", "dist={} > OPEN_DIST={}".format(dist, OPEN_DIST))
-            return
-        try_snap(dist)
+        global open_readings
+        if elapsed() < FOLLOW_OPEN_GRACE_MS:
+            open_readings = 0
+        elif dist > OPEN_DIST:
+            open_readings += 1
+            if open_readings >= OPEN_CONFIRM_READINGS:
+                log("FOLLOW", "opening confirmed at gyro={}, clearing corner without grid realignment".format(
+                    heading()))
+                set_state("CLEAR_CORNER", "dist={} > OPEN_DIST={} for {} readings".format(
+                    dist, OPEN_DIST, open_readings))
+                return
+        else:
+            open_readings = 0
+        # Snapping stays disabled: the gyro heading is never rewritten. The trim only
+        # shifts where FOLLOW aims, so a slightly-off gyro grid no longer leaves the
+        # robot parked too close to or too far from the wall.
+        # Keep the old learned trim disabled. Use only distance error plus a gentle
+        # wall-distance trend correction, then hard-clamp the combined wall authority.
         wall_error = dist - TARGET_DIST
-        offset = max(-WALL_ANGLE_MAX, min(WALL_ANGLE_MAX, WALL_ANGLE_GAIN * wall_error))
+        distance_offset = max(-WALL_ANGLE_MAX, min(WALL_ANGLE_MAX, WALL_ANGLE_GAIN * wall_error))
+        trend_offset = update_wall_trend(dist)
+        offset = max(-WALL_ANGLE_MAX, min(WALL_ANGLE_MAX, distance_offset + trend_offset))
         if log_due():
-            log("FOLLOW", "dist={} wall_err={} offset={} gyro={}".format(
-                dist, wall_error, offset, heading()))
-        drive_straight(MAZE_SPEED, turn_target + offset)
+            log("FOLLOW", "dist={} wall_err={} dist_off={} trend={} offset={} gyro={}".format(
+                dist, wall_error, round(distance_offset, 1), round(trend_offset, 1),
+                round(offset, 1), heading()))
+        # During wall following, let the ultrasonic controller steer directly.
+        # The gyro is reserved for explicit turns/alignment checkpoints.
+        robot.drive(MAZE_SPEED, offset)
 
     elif state == "CLEAR_CORNER":
-        drive_straight(MAZE_SPEED, turn_target)
+        # Clear the opening without forcing the physical gyro back to the logical grid.
+        robot.drive(MAZE_SPEED, 0)
         if bumper.pressed():
             set_state("BACKUP", "bumper pressed in CLEAR_CORNER")
-        elif elapsed() > 1000:
-            log("CLEAR", "cleared corner, turning right")
+        elif elapsed() > 1250:
+            log("CLEAR", "cleared corner at physical gyro={}, logical grid={}, turning right".format(heading(), turn_target))
             start_turn(90, "ENTER")
 
     elif state == "ENTER":
-        drive_straight(MAZE_SPEED, turn_target)
+        robot.drive(MAZE_SPEED, 0)
         dist = ultra_sensor.distance()
         if bumper.pressed():
             set_state("BACKUP", "bumper pressed in ENTER")
@@ -466,7 +653,8 @@ try:
                     autopilot_stop()
                 elif key == "o":
                     finish_armed = True
-                    log("AUTO", "FINISH armed: the next FINISH color will end the run")
+                    finish_white_seen = False
+                    log("AUTO", "FINISH armed: waiting for WHITE before FINISH detection becomes active")
                 elif not autopilot_active:
                     if key == "w":
                         robot.drive(900, 0)
@@ -500,3 +688,4 @@ finally:
     stop_all()
     client_socket.close()
     server_socket.close()
+
